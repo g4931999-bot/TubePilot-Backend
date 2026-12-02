@@ -12,6 +12,7 @@
 const cron = require('node-cron');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
+const GiftCode = require('../models/GiftCode');
 
 const VALID_DAYS = Number(process.env.PLAN_VALID_DAYS || 30);
 const DAY = 24 * 3600 * 1000;
@@ -72,10 +73,20 @@ const runExpiry = async () => {
   }
 };
 
+// Gift codes with an expiry time are switched OFF the minute they expire.
+const expireGiftCodes = async () => {
+  const r = await GiftCode.updateMany(
+    { active: true, expiresAt: { $ne: null, $lte: new Date() } },
+    { $set: { active: false } }
+  );
+  if (r.modifiedCount) console.log(`🎁 [GiftCode] ${r.modifiedCount} expired code(s) switched off`);
+};
+
 let started = false;
 const startPlanExpiry = () => {
   if (started) return;
   started = true;
+  cron.schedule('* * * * *', () => expireGiftCodes().catch((e) => console.error('❌ [GiftCode expiry]', e.message)), { timezone: 'Asia/Kolkata' });
   cron.schedule('7 * * * *', () => runExpiry().catch((e) => console.error('❌ [PlanExpiry]', e.message)), { timezone: 'Asia/Kolkata' });
   console.log(`⌛ Plan expiry job running (hourly, plans last ${VALID_DAYS} days)`);
 };
