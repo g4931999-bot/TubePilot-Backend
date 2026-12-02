@@ -100,6 +100,12 @@ router.get('/oauth/callback', async (req, res) => {
     };
     await user.save();
 
+    // Handle (@name) for the admin panel. strict:false => saved even without a schema field.
+    try {
+      const handle = channel.snippet.customUrl || '';
+      if (handle) await User.updateOne({ _id: user._id }, { $set: { 'youtubeChannel.customUrl': handle } }, { strict: false });
+    } catch (e) { console.error('save customUrl failed:', e.message); }
+
     // ⚠️ NEW: brand-new channel -> milestone card can show now; channel already in our DB -> card after 15 days
     onChannelConnected(user).catch((e) => console.error('Milestone on connect failed:', e.message));
 
