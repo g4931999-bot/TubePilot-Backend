@@ -4,6 +4,8 @@ const upload = require('../middleware/upload');
 const User = require('../models/User');
 const Video = require('../models/Video');
 const Transaction = require('../models/Transaction');
+
+const PAY_TYPES = ['diamond_purchase', 'subscription_charge'];
 const PaymentSettings = require('../models/PaymentSettings');
 const Notification = require('../models/Notification');
 const GiftCode = require('../models/GiftCode');
@@ -22,14 +24,14 @@ router.get('/dashboard', async (req, res) => {
         User.countDocuments({ role: 'user' }),
         User.countDocuments({ role: 'user', isActive: true }),
         User.countDocuments({ role: 'user', youtubeChannel: { $ne: null } }),
-        Transaction.countDocuments({ type: 'diamond_purchase', status: 'pending' }),
-        Transaction.countDocuments({ type: 'diamond_purchase', status: 'approved' }),
-        Transaction.countDocuments({ type: 'diamond_purchase', status: 'rejected' }),
+        Transaction.countDocuments({ type: { $in: PAY_TYPES }, status: 'pending' }),
+        Transaction.countDocuments({ type: { $in: PAY_TYPES }, status: 'approved' }),
+        Transaction.countDocuments({ type: { $in: PAY_TYPES }, status: 'rejected' }),
         Video.countDocuments({ status: { $in: ['queued', 'processing'] } })
       ]);
 
     const revenueAgg = await Transaction.aggregate([
-      { $match: { type: 'diamond_purchase', status: 'approved' } },
+      { $match: { type: { $in: PAY_TYPES }, status: 'approved' } },
       { $group: { _id: null, total: { $sum: '$amountINR' } } }
     ]);
 
@@ -53,9 +55,15 @@ router.get('/dashboard', async (req, res) => {
 
 // @route GET /api/admin/payments?status=pending
 router.get('/payments', async (req, res) => {
-  const filter = { type: 'diamond_purchase' };
+  const filter = { type: { $in: PAY_TYPES } };
   if (req.query.status) filter.status = req.query.status;
-  const transactions = await Transaction.find(filter).populate('user', 'userId name email').sort({ createdAt: -1 });
+  // lean() => real saved fields (gmail, username, mobile, channel handle + logo) come through as-is.
+  // Only safe fields are selected - tokens are never sent.
+  const transactions = await Transaction.find(filter)
+    .populate('user', 'userId name username email mobile mobileIsWhatsapp avatar youtubeChannel.channelId youtubeChannel.channelTitle youtubeChannel.thumbnail youtubeChannel.customUrl')
+    .sort({ createdAt: -1 })
+    .limit(300)
+    .lean();
   res.json({ success: true, transactions });
 });
 
@@ -186,7 +194,11 @@ router.get('/users', async (req, res) => {
     const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
     filter.$or = [{ username: regex }, { email: regex }, { name: regex }, { userId: regex }];
   }
-  const users = await User.find(filter).select('-password -refreshTokens').sort({ createdAt: -1 }).limit(100);
+  const users = await User.find(filter)
+    .select('-password -refreshTokens -youtubeChannel.accessToken -youtubeChannel.refreshToken')
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .lean();
   res.json({ success: true, users });
 });
 
@@ -262,10 +274,16 @@ const _randomCode = (length = 8) => {
 // If `code` is omitted, a random 8-character code is generated.
 router.post('/gift-codes', async (req, res) => {
   try {
-    const { code, diamondValue, label, maxRedemptions } = req.body;
-    const value = Number(diamondValue);
-    if (![2, 3].includes(value)) {
-      return res.status(400).json({ success: false, message: 'diamondValue must be exactly 2 or 3' });
+    const { code, diamondValue, label, maxRedemptions, expiresAt } = req.body;
+    const value = Math.floor(Number(diamondValue));
+    if (!Number.isFinite(value) || value < 1 || value > 100000) {
+      return res.status(400).json({ success: false, message: 'Diamonds must be a number between 1 and 100000' });
+    }
+    let expiry = null;
+    if (expiresAt) {
+      expiry = new Date(expiresAt);
+      if (isNaN(expiry.getTime())) return res.status(400).json({ success: false, message: 'Invalid expiry date' });
+      if (expiry.getTime() <= Date.now()) return res.status(400).json({ success: false, message: 'Expiry must be in the future' });
     }
 
     let finalCode = (code || '').trim().toUpperCase();
@@ -284,6 +302,7 @@ router.post('/gift-codes', async (req, res) => {
       diamondValue: value,
       label: label || '',
       createdBy: req.user._id,
+      expiresAt: expiry,
       maxRedemptions: maxRedemptions ? Number(maxRedemptions) : null
     });
 
@@ -308,6 +327,9 @@ router.patch('/gift-codes/:id/toggle-active', async (req, res) => {
   try {
     const giftCode = await GiftCode.findById(req.params.id);
     if (!giftCode) return res.status(404).json({ success: false, message: 'Gift code not found' });
+    if (!giftCode.active && giftCode.expiresAt && giftCode.expiresAt.getTime() <= Date.now()) {
+      return res.status(400).json({ success: false, message: 'This code has expired - create a new one.' });
+    }
     giftCode.active = !giftCode.active;
     await giftCode.save();
     res.json({ success: true, giftCode });
