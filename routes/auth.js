@@ -162,6 +162,28 @@ router.get('/me', protect, async (req, res) => {
   res.json({ success: true, user: req.user.toSafeObject() });
 });
 
+// @route POST /api/auth/save-mobile  { mobile, isWhatsapp }
+// Any country: optional leading +, 7-15 digits (spaces / dashes are ignored).
+router.post('/save-mobile', protect, async (req, res) => {
+  try {
+    const raw = String(req.body.mobile || '').trim();
+    const digits = raw.replace(/[^0-9]/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      return res.status(400).json({ success: false, message: 'Enter a valid mobile number (7-15 digits)' });
+    }
+    const mobile = (raw.startsWith('+') ? '+' : '') + digits;
+    // strict:false -> saved even if the User schema has no `mobile` field yet
+    await User.updateOne(
+      { _id: req.user._id },
+      { $set: { mobile, mobileIsWhatsapp: req.body.isWhatsapp !== false } },
+      { strict: false }
+    );
+    res.json({ success: true, mobile });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // @route POST /api/auth/setup-username
 router.post('/setup-username', protect, async (req, res) => {
   try {
