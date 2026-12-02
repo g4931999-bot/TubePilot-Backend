@@ -260,6 +260,53 @@ router.delete('/users/:id', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Ratings (the in-app "Rate Us" ratings)
+// ---------------------------------------------------------------------------
+// @route GET /api/admin/ratings
+// Finds the Rating model that routes/ratings.js registered (no model file needed here),
+// returns every real rating with the user's Gmail, username, mobile, channel handle + logo.
+router.get('/ratings', async (req, res) => {
+  try {
+    const Rating = require('../models/Rating');
+
+    // skipped ("Maybe later") entries have stars = null and are left out
+    const rows = await Rating.find({ skipped: { $ne: true }, stars: { $gte: 1 } }).sort({ createdAt: -1 }).limit(500).lean();
+    const ids = [...new Set(rows.map((r) => String(r.user || r.userId || '')).filter(Boolean))];
+    const users = ids.length
+      ? await User.find({ _id: { $in: ids } })
+          .select('userId name username email mobile mobileIsWhatsapp youtubeChannel.channelId youtubeChannel.channelTitle youtubeChannel.thumbnail youtubeChannel.customUrl')
+          .lean()
+      : [];
+    const byId = new Map(users.map((u) => [String(u._id), u]));
+
+    const breakdown = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    let sum = 0;
+    const ratings = rows.map((r) => {
+      const stars = Number(r.stars) || 0;
+      if (breakdown[stars] !== undefined) breakdown[stars] += 1;
+      sum += stars;
+      return {
+        _id: r._id,
+        stars,
+        reviewText: r.reviewText || r.review || '',
+        email: r.email || '',
+        createdAt: r.createdAt,
+        user: byId.get(String(r.user || r.userId || '')) || null
+      };
+    });
+    res.json({
+      success: true,
+      ratings,
+      count: ratings.length,
+      average: ratings.length ? Math.round((sum / ratings.length) * 10) / 10 : 0,
+      breakdown
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Gift Codes
 // ---------------------------------------------------------------------------
 
