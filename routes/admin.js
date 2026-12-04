@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { protect, adminOnly } = require('../middleware/auth');
 const upload = require('../middleware/upload');
 const User = require('../models/User');
@@ -200,6 +201,194 @@ router.get('/users', async (req, res) => {
     .limit(100)
     .lean();
   res.json({ success: true, users });
+});
+
+// ---------------------------------------------------------------------------
+// NEW USERS (date-wise list, WhatsApp outreach, bell, "contacted" tracking)
+// All dates use Asia/Kolkata (IST): the day changes at 12:00 AM IST.
+// ---------------------------------------------------------------------------
+const IST_MS = 5.5 * 3600 * 1000;
+const DAY_MS = 24 * 3600 * 1000;
+const PLAN_VALID_MS = Number(process.env.PLAN_VALID_DAYS || 30) * DAY_MS; // same value routes/subscription.js uses
+const NEW_USERS_PAGE_SIZE = 50;
+const HAS_MOBILE = { $exists: true, $nin: [null, ''] };
+// statuses that do NOT count as a finished upload (adjust here if your Video model uses other names)
+const NOT_DONE_VIDEO_STATUSES = ['failed', 'queued', 'processing'];
+
+// Start (00:00 IST) of today, or of `daysBack` days earlier, as a real Date.
+const istDayStart = (daysBack = 0) => {
+  const istNow = Date.now() + IST_MS;
+  const startIst = Math.floor(istNow / DAY_MS) * DAY_MS;
+  return new Date(startIst - IST_MS - daysBack * DAY_MS);
+};
+
+// Users with a paid Rs10 month that is still running (same rule as GET /api/subscription/status).
+const getSubscribedUserIds = () =>
+  Transaction.distinct('user', {
+    type: 'subscription_charge',
+    status: 'approved',
+    cashfreeOrderId: /^TM/,
+    utrNumber: { $ne: 'EXPIRED' },
+    reviewedAt: { $gte: new Date(Date.now() - PLAN_VALID_MS) }
+  });
+
+const NEW_USER_SELECT =
+  'userId name username email phone mobile mobileIsWhatsapp avatar createdAt freeUploadsRemaining contacted contactedAt contactNote ' +
+  'youtubeChannel.channelId youtubeChannel.channelTitle youtubeChannel.thumbnail youtubeChannel.customUrl';
+
+// @route GET /api/admin/new-users?filter=&days=&search=&page=
+router.get('/new-users', async (req, res) => {
+  try {
+    const filter = String(req.query.filter || 'all');
+    const days = Math.max(0, parseInt(req.query.days, 10) || 0); // 0 = all time
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const search = String(req.query.search || '').trim().slice(0, 100);
+
+    const subIds = await getSubscribedUserIds();
+
+    const and = [{ role: 'user' }];
+    if (days > 0) and.push({ createdAt: { $gte: istDayStart(days - 1) } }); // 1 = today, 2 = today + yesterday ...
+    if (filter === 'with_mobile') and.push({ mobile: HAS_MOBILE });
+    else if (filter === 'no_mobile') and.push({ $or: [{ mobile: { $exists: false } }, { mobile: null }, { mobile: '' }] });
+    else if (filter === 'subscribed') and.push({ _id: { $in: subIds } });
+    else if (filter === 'not_subscribed') and.push({ _id: { $nin: subIds } });
+    else if (filter === 'not_contacted') and.push({ contacted: { $ne: true } });
+
+    if (search) {
+      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      and.push({ $or: [{ username: regex }, { email: regex }, { name: regex }, { mobile: regex }, { phone: regex }, { userId: regex }] });
+    }
+    const query = { $and: and };
+
+    const todayStart = istDayStart(0);
+    const base = { role: 'user' };
+    const [rows, total, cToday, cYesterday, cLast7, cAll, cTodayMobile, cAllMobile, cNotSub, cNotContacted] = await Promise.all([
+      User.find(query)
+        .select(NEW_USER_SELECT)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((page - 1) * NEW_USERS_PAGE_SIZE)
+        .limit(NEW_USERS_PAGE_SIZE)
+        .lean(),
+      User.countDocuments(query),
+      User.countDocuments({ ...base, createdAt: { $gte: todayStart } }),
+      User.countDocuments({ ...base, createdAt: { $gte: istDayStart(1), $lt: todayStart } }),
+      User.countDocuments({ ...base, createdAt: { $gte: istDayStart(6) } }),
+      User.countDocuments(base),
+      User.countDocuments({ ...base, createdAt: { $gte: todayStart }, mobile: HAS_MOBILE }),
+      User.countDocuments({ ...base, mobile: HAS_MOBILE }),
+      User.countDocuments({ ...base, _id: { $nin: subIds } }),
+      User.countDocuments({ ...base, contacted: { $ne: true } })
+    ]);
+
+    // extra per-user facts for THIS page only
+    const ids = rows.map((r) => r._id);
+    const subSet = new Set(subIds.map(String));
+    let paidSet = new Set();
+    const doneMap = new Map();
+    if (ids.length) {
+      try {
+        const paid = await Transaction.distinct('user', { user: { $in: ids }, type: { $in: PAY_TYPES }, status: 'approved' });
+        paidSet = new Set(paid.map(String));
+      } catch (e) {
+        console.error('[admin/new-users] paid lookup failed:', e.message);
+      }
+      try {
+        const done = await Video.aggregate([
+          { $match: { user: { $in: ids }, status: { $nin: NOT_DONE_VIDEO_STATUSES } } },
+          { $group: { _id: '$user', n: { $sum: 1 } } }
+        ]);
+        done.forEach((d) => doneMap.set(String(d._id), d.n));
+      } catch (e) {
+        console.error('[admin/new-users] uploadsDone lookup failed:', e.message);
+      }
+    }
+
+    const items = rows.map((u) => {
+      const ch = u.youtubeChannel;
+      const key = String(u._id);
+      const mobile = u.mobile || u.phone || undefined;
+      return {
+        _id: u._id,
+        userId: u.userId,
+        name: u.name || undefined,
+        username: u.username || undefined,
+        email: u.email || '',
+        mobile,
+        mobileIsWhatsapp: mobile ? !!u.mobileIsWhatsapp : false,
+        avatar: u.avatar || undefined,
+        createdAt: u.createdAt,
+        youtubeChannel: ch && ch.channelId
+          ? { channelId: ch.channelId, channelTitle: ch.channelTitle, thumbnail: ch.thumbnail, customUrl: ch.customUrl }
+          : undefined,
+        isSubscribed: subSet.has(key),
+        hasEverPaid: paidSet.has(key),
+        freeUploadsRemaining: u.freeUploadsRemaining || 0,
+        uploadsDone: doneMap.get(key) || 0,
+        contacted: !!u.contacted,
+        contactedAt: u.contactedAt || undefined,
+        contactNote: u.contactNote || undefined
+      };
+    });
+
+    res.json({
+      success: true,
+      items,
+      page,
+      pages: Math.max(1, Math.ceil(total / NEW_USERS_PAGE_SIZE)),
+      total,
+      counts: {
+        today: cToday,
+        yesterday: cYesterday,
+        last7Days: cLast7,
+        total: cAll,
+        todayWithMobile: cTodayMobile,
+        totalWithMobile: cAllMobile,
+        notSubscribed: cNotSub,
+        notContacted: cNotContacted
+      }
+    });
+  } catch (err) {
+    console.error('❌ [admin/new-users]', err.message);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// @route GET /api/admin/new-users/summary   (small + fast, polled by the bell)
+router.get('/new-users/summary', async (req, res) => {
+  try {
+    const base = { role: 'user' };
+    const todayStart = istDayStart(0);
+    const [total, latest, today, todayWithMobile] = await Promise.all([
+      User.countDocuments(base),
+      User.findOne(base).sort({ createdAt: -1 }).select('createdAt').lean(),
+      User.countDocuments({ ...base, createdAt: { $gte: todayStart } }),
+      User.countDocuments({ ...base, createdAt: { $gte: todayStart }, mobile: HAS_MOBILE })
+    ]);
+    res.json({ success: true, total, latestCreatedAt: latest ? latest.createdAt : null, today, todayWithMobile });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// @route PATCH /api/admin/users/:id/contacted   { contacted: boolean, note?: string }
+router.patch('/users/:id/contacted', async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json({ success: false, message: 'Invalid user id' });
+    }
+    const contacted = req.body.contacted === true;
+    const set = { contacted, contactedAt: contacted ? new Date() : null };
+    if (contacted && typeof req.body.note === 'string') set.contactNote = req.body.note.trim().slice(0, 300);
+    if (!contacted) set.contactNote = '';
+
+    const user = await User.findOneAndUpdate({ _id: req.params.id, role: 'user' }, { $set: set }, { new: true })
+      .select('contacted contactedAt contactNote')
+      .lean();
+    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+    res.json({ success: true, user: { _id: user._id, contacted: !!user.contacted, contactedAt: user.contactedAt, contactNote: user.contactNote || '' } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 // @route PATCH /api/admin/users/:id/force-logout
