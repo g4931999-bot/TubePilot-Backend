@@ -5,6 +5,7 @@ const YouTubeChannelSchema = new mongoose.Schema({
   channelId: String,
   channelTitle: String,
   thumbnail: String,
+  customUrl: String, // NEW: channel handle (@name) shown in the admin panel
   subscriberCount: String,
   category: { type: String, default: null },
   accessToken: String,
@@ -91,6 +92,10 @@ const UserSchema = new mongoose.Schema({
   username: { type: String, unique: true, sparse: true },
   email: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
   phone: { type: String, unique: true, sparse: true },
+  // NEW: mobile saved by POST /api/auth/save-mobile (was saved with strict:false before).
+  // Declared here so admin queries / filters on it are never stripped by Mongoose.
+  mobile: { type: String },
+  mobileIsWhatsapp: { type: Boolean },
   password: { type: String, select: false },
   authProvider: { type: String, enum: ['local', 'google', 'phone'], default: 'local' },
   googleId: { type: String, sparse: true },
@@ -141,8 +146,15 @@ const UserSchema = new mongoose.Schema({
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
   isActive: { type: Boolean, default: true },
 
-  mcpConnectedAt: { type: Date, default: null }
+  mcpConnectedAt: { type: Date, default: null },
+
+  // NEW: admin "New Users" outreach tracking (admin messaged this user on WhatsApp)
+  contacted: { type: Boolean, default: false },
+  contactedAt: { type: Date, default: null },
+  contactNote: { type: String, default: '' }
 }, { timestamps: true });
+
+UserSchema.index({ createdAt: -1 });
 
 UserSchema.pre('save', async function (next) {
   if (!this.isModified('password') || !this.password) return next();
