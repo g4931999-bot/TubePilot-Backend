@@ -283,6 +283,7 @@ const processVideoTargets = async (video) => {
       }
       target.failReason = err.message;
       target.status = 'failed';
+      require('../utils/errorLog').logError(err.code === 'YOUTUBE_QUOTA_EXCEEDED' ? 'quota' : 'upload', `${target.platform}: ${err.message}`, { route: `scheduler/video/${video._id}`, user: user._id });
 
       const needsYouTubeReauth = target.platform === 'youtube' && err.code === 'YOUTUBE_REAUTH_REQUIRED';
 
