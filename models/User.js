@@ -151,7 +151,12 @@ const UserSchema = new mongoose.Schema({
   // NEW: admin "New Users" outreach tracking (admin messaged this user on WhatsApp)
   contacted: { type: Boolean, default: false },
   contactedAt: { type: Date, default: null },
-  contactNote: { type: String, default: '' }
+  contactNote: { type: String, default: '' },
+  // which message/segment the admin used when marking this user contacted (Campaigns page)
+  contactCampaign: { type: String, default: '' },
+
+  // admin can stop the "connect your channel" popup for ONE user
+  channelReminderMuted: { type: Boolean, default: false }
 }, { timestamps: true });
 
 UserSchema.index({ createdAt: -1 });
