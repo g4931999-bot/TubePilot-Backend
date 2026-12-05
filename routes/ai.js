@@ -43,6 +43,7 @@ const refundDiamonds = async (user, cost) => {
 
 const logAiError = (routeName, err) => {
   console.error(`❌ [AI:${routeName}] ${err.message}`);
+  if (err.code !== 'INSUFFICIENT_DIAMONDS') require('../utils/errorLog').logError('ai', err, { route: `ai/${routeName}` });
   if (err.stack) console.error(err.stack);
 };
 

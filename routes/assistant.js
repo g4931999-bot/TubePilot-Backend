@@ -111,6 +111,8 @@ router.post('/understand', protect, async (req, res) => {
 
     const out = await askJson(system, message, 400);
     const intent = INTENTS.includes(out.intent) ? out.intent : 'chat';
+    // admin "AI Usage" page: store only WHO asked and WHICH intent - never the message text
+    require('../models/AiUsageLog').create({ user: req.user._id, intent }).catch(() => {});
 
     let scheduleIso = null;
     if (intent === 'time' && out.scheduleIso) {
@@ -133,6 +135,7 @@ router.post('/understand', protect, async (req, res) => {
     });
   } catch (err) {
     console.error('❌ [Assistant] understand:', err.response?.data || err.message);
+    require('../utils/errorLog').logError('ai', err.detail || err.message, { route: 'assistant/understand', user: req.user });
     res.status(500).json({ success: false, message: 'AI is busy right now. Please try again.', detail: err.detail || err.message });
   }
 });

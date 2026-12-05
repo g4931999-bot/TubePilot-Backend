@@ -574,4 +574,7 @@ router.patch('/gift-codes/:id/toggle-active', async (req, res) => {
   }
 });
 
+// Missing admin routes (subscriptions, notifications, videos, quota, live, error-logs, ai-usage, user profile/diamonds/free-uploads)
+router.use(require('./adminOps'));
+
 module.exports = router;
