@@ -181,6 +181,7 @@ app.use('/mcp', require('./routes/mcp'));
 
 app.use('/api/wallet', walletRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/settings', require('./routes/appSettings')); // mobile app: channel-connect popup config
 app.use('/api/ai', aiRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/analytics', analyticsRoutes);
@@ -273,6 +274,7 @@ app.use('/api', (req, res) => res.status(404).json({ success: false, message: 'A
 // Global Centralized Error Handler
 app.use((err, req, res, next) => {
   console.error('❌ [Global Server Error]', req.method, req.originalUrl, '\n', err.stack || err.message);
+  if (err.message !== 'Not allowed by CORS') require('./utils/errorLog').logError('server', err, { route: `${req.method} ${req.originalUrl}`, user: req.user });
   if (err.message === 'Not allowed by CORS') {
     return res.status(403).json({ success: false, message: 'CORS policy blocked this request' });
   }
