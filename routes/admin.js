@@ -13,6 +13,7 @@ const GiftCode = require('../models/GiftCode');
 const { sendPushToUser } = require('../utils/push');
 const { uploadBufferToCloudinary, account1 } = require('../utils/cloudinary');
 const { deleteUserAccountCascade } = require('../utils/user');
+const { channelCondition, enrichUsers, LITE_SELECT } = require('../utils/userLite');
 
 const router = express.Router();
 router.use(protect, adminOnly);
@@ -187,20 +188,39 @@ router.put('/payment-settings', upload.single('qrImage'), async (req, res) => {
   }
 });
 
-// @route GET /api/admin/users?search=text
+// @route GET /api/admin/users?search=text&channel=connected|not_connected|handle_missing&limit=
+// Returns UserLite items + counts.channelConnected / channelNotConnected / handleMissing.
 router.get('/users', async (req, res) => {
-  const filter = { role: 'user' };
-  const search = (req.query.search || '').trim();
-  if (search) {
-    const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    filter.$or = [{ username: regex }, { email: regex }, { name: regex }, { userId: regex }];
+  try {
+    const and = [{ role: 'user' }];
+    const search = (req.query.search || '').trim().slice(0, 100);
+    if (search) {
+      const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      and.push({ $or: [{ username: regex }, { email: regex }, { name: regex }, { userId: regex }, { mobile: regex }] });
+    }
+    const cc = channelCondition(String(req.query.channel || ''));
+    if (cc) and.push(cc);
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 100));
+    const query = { $and: and };
+    const base = { role: 'user' };
+
+    const [rows, total, cConnected, cNot, cMissing] = await Promise.all([
+      User.find(query).select(LITE_SELECT).sort({ createdAt: -1 }).limit(limit).lean(),
+      User.countDocuments(query),
+      User.countDocuments({ ...base, ...channelCondition('connected') }),
+      User.countDocuments({ ...base, ...channelCondition('not_connected') }),
+      User.countDocuments({ ...base, ...channelCondition('handle_missing') })
+    ]);
+
+    res.json({
+      success: true,
+      users: await enrichUsers(rows),
+      total,
+      counts: { channelConnected: cConnected, channelNotConnected: cNot, handleMissing: cMissing }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
   }
-  const users = await User.find(filter)
-    .select('-password -refreshTokens -youtubeChannel.accessToken -youtubeChannel.refreshToken')
-    .sort({ createdAt: -1 })
-    .limit(100)
-    .lean();
-  res.json({ success: true, users });
 });
 
 // ---------------------------------------------------------------------------
@@ -232,9 +252,7 @@ const getSubscribedUserIds = () =>
     reviewedAt: { $gte: new Date(Date.now() - PLAN_VALID_MS) }
   });
 
-const NEW_USER_SELECT =
-  'userId name username email phone mobile mobileIsWhatsapp avatar createdAt freeUploadsRemaining contacted contactedAt contactNote ' +
-  'youtubeChannel.channelId youtubeChannel.channelTitle youtubeChannel.thumbnail youtubeChannel.customUrl';
+const NEW_USER_SELECT = LITE_SELECT;
 
 // @route GET /api/admin/new-users?filter=&days=&search=&page=
 router.get('/new-users', async (req, res) => {
@@ -243,6 +261,7 @@ router.get('/new-users', async (req, res) => {
     const days = Math.max(0, parseInt(req.query.days, 10) || 0); // 0 = all time
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const search = String(req.query.search || '').trim().slice(0, 100);
+    const channel = String(req.query.channel || '');
 
     const subIds = await getSubscribedUserIds();
 
@@ -253,6 +272,8 @@ router.get('/new-users', async (req, res) => {
     else if (filter === 'subscribed') and.push({ _id: { $in: subIds } });
     else if (filter === 'not_subscribed') and.push({ _id: { $nin: subIds } });
     else if (filter === 'not_contacted') and.push({ contacted: { $ne: true } });
+    const channelCond = channelCondition(channel);
+    if (channelCond) and.push(channelCond);
 
     if (search) {
       const regex = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -262,7 +283,7 @@ router.get('/new-users', async (req, res) => {
 
     const todayStart = istDayStart(0);
     const base = { role: 'user' };
-    const [rows, total, cToday, cYesterday, cLast7, cAll, cTodayMobile, cAllMobile, cNotSub, cNotContacted] = await Promise.all([
+    const [rows, total, cToday, cYesterday, cLast7, cAll, cTodayMobile, cAllMobile, cNotSub, cNotContacted, cChConnected, cChNot, cChMissing] = await Promise.all([
       User.find(query)
         .select(NEW_USER_SELECT)
         .sort({ createdAt: -1, _id: -1 })
@@ -277,58 +298,14 @@ router.get('/new-users', async (req, res) => {
       User.countDocuments({ ...base, createdAt: { $gte: todayStart }, mobile: HAS_MOBILE }),
       User.countDocuments({ ...base, mobile: HAS_MOBILE }),
       User.countDocuments({ ...base, _id: { $nin: subIds } }),
-      User.countDocuments({ ...base, contacted: { $ne: true } })
+      User.countDocuments({ ...base, contacted: { $ne: true } }),
+      User.countDocuments({ ...base, ...channelCondition('connected') }),
+      User.countDocuments({ ...base, ...channelCondition('not_connected') }),
+      User.countDocuments({ ...base, ...channelCondition('handle_missing') })
     ]);
 
-    // extra per-user facts for THIS page only
-    const ids = rows.map((r) => r._id);
-    const subSet = new Set(subIds.map(String));
-    let paidSet = new Set();
-    const doneMap = new Map();
-    if (ids.length) {
-      try {
-        const paid = await Transaction.distinct('user', { user: { $in: ids }, type: { $in: PAY_TYPES }, status: 'approved' });
-        paidSet = new Set(paid.map(String));
-      } catch (e) {
-        console.error('[admin/new-users] paid lookup failed:', e.message);
-      }
-      try {
-        const done = await Video.aggregate([
-          { $match: { user: { $in: ids }, status: { $nin: NOT_DONE_VIDEO_STATUSES } } },
-          { $group: { _id: '$user', n: { $sum: 1 } } }
-        ]);
-        done.forEach((d) => doneMap.set(String(d._id), d.n));
-      } catch (e) {
-        console.error('[admin/new-users] uploadsDone lookup failed:', e.message);
-      }
-    }
-
-    const items = rows.map((u) => {
-      const ch = u.youtubeChannel;
-      const key = String(u._id);
-      const mobile = u.mobile || u.phone || undefined;
-      return {
-        _id: u._id,
-        userId: u.userId,
-        name: u.name || undefined,
-        username: u.username || undefined,
-        email: u.email || '',
-        mobile,
-        mobileIsWhatsapp: mobile ? !!u.mobileIsWhatsapp : false,
-        avatar: u.avatar || undefined,
-        createdAt: u.createdAt,
-        youtubeChannel: ch && ch.channelId
-          ? { channelId: ch.channelId, channelTitle: ch.channelTitle, thumbnail: ch.thumbnail, customUrl: ch.customUrl }
-          : undefined,
-        isSubscribed: subSet.has(key),
-        hasEverPaid: paidSet.has(key),
-        freeUploadsRemaining: u.freeUploadsRemaining || 0,
-        uploadsDone: doneMap.get(key) || 0,
-        contacted: !!u.contacted,
-        contactedAt: u.contactedAt || undefined,
-        contactNote: u.contactNote || undefined
-      };
-    });
+    // channel state, plan, uploads, campaign ... for THIS page only (see utils/userLite.js)
+    const items = await enrichUsers(rows);
 
     res.json({
       success: true,
@@ -344,7 +321,10 @@ router.get('/new-users', async (req, res) => {
         todayWithMobile: cTodayMobile,
         totalWithMobile: cAllMobile,
         notSubscribed: cNotSub,
-        notContacted: cNotContacted
+        notContacted: cNotContacted,
+        channelConnected: cChConnected,
+        channelNotConnected: cChNot,
+        handleMissing: cChMissing
       }
     });
   } catch (err) {
@@ -370,7 +350,7 @@ router.get('/new-users/summary', async (req, res) => {
   }
 });
 
-// @route PATCH /api/admin/users/:id/contacted   { contacted: boolean, note?: string }
+// @route PATCH /api/admin/users/:id/contacted   { contacted: boolean, note?: string, campaign?: string }
 router.patch('/users/:id/contacted', async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -380,12 +360,16 @@ router.patch('/users/:id/contacted', async (req, res) => {
     const set = { contacted, contactedAt: contacted ? new Date() : null };
     if (contacted && typeof req.body.note === 'string') set.contactNote = req.body.note.trim().slice(0, 300);
     if (!contacted) set.contactNote = '';
+    // which message/segment this contact belongs to (Campaigns page). Cleared on undo.
+    const CAMPAIGNS = ['new_user', 'no_channel', 'no_upload', 'free_finished', 'plan_expiring', 'plan_expired'];
+    if (!contacted) set.contactCampaign = '';
+    else if (typeof req.body.campaign === 'string' && CAMPAIGNS.includes(req.body.campaign)) set.contactCampaign = req.body.campaign;
 
     const user = await User.findOneAndUpdate({ _id: req.params.id, role: 'user' }, { $set: set }, { new: true })
-      .select('contacted contactedAt contactNote')
+      .select('contacted contactedAt contactNote contactCampaign')
       .lean();
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-    res.json({ success: true, user: { _id: user._id, contacted: !!user.contacted, contactedAt: user.contactedAt, contactNote: user.contactNote || '' } });
+    res.json({ success: true, user: { _id: user._id, contacted: !!user.contacted, contactedAt: user.contactedAt, contactNote: user.contactNote || '', campaign: user.contactCampaign || '' } });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -576,5 +560,7 @@ router.patch('/gift-codes/:id/toggle-active', async (req, res) => {
 
 // Missing admin routes (subscriptions, notifications, videos, quota, live, error-logs, ai-usage, user profile/diamonds/free-uploads)
 router.use(require('./adminOps'));
+// Part 4: channel-connect popup settings, channel sync, funnel, segments, campaigns, Excel export
+router.use(require('./adminGrowth'));
 
 module.exports = router;
