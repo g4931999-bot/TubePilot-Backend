@@ -42,6 +42,7 @@ const quotaError = () => {
 const markQuotaIfExceeded = (err) => {
   if (!isQuotaError(err)) return err;
   quotaBlockedUntil = Date.now() + msUntilPacificMidnight();
+  require('./errorLog').logError('quota', 'YouTube daily quota exhausted - blocked until ' + new Date(quotaBlockedUntil).toISOString(), { route: 'youtube-api' });
   console.error('⛔ [YouTube] daily quota exhausted - blocked until', new Date(quotaBlockedUntil).toISOString());
   return quotaError();
 };
@@ -140,4 +141,7 @@ const fetchCompetitorStats = async ({ channelId, handle, mode = 'advance' }) => 
 
 // getYoutubeClient is exported so utils/competitorIngest.js can reuse the same API-key client.
 // markQuotaIfExceeded: other files can wrap their own YouTube calls with it in a catch block.
-module.exports = { getYoutubeClient, resolvePublicChannel, computeChannelVph, fetchCompetitorStats, markQuotaIfExceeded, isQuotaError };
+// admin panel (Quota page) reads this to show the "breaker" banner
+const getQuotaBlockedUntil = () => quotaBlockedUntil;
+
+module.exports = { getQuotaBlockedUntil, getYoutubeClient, resolvePublicChannel, computeChannelVph, fetchCompetitorStats, markQuotaIfExceeded, isQuotaError };
