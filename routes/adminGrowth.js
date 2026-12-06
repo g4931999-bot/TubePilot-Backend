@@ -8,6 +8,9 @@
 //   Growth:
 //     GET /api/admin/funnel?days=      GET /api/admin/segments?days=     GET /api/admin/segments/:key
 //     GET /api/admin/campaigns         GET /api/admin/export/users?format=pdf&...
+//     GET /api/admin/export/contacts?type=connected|not_connected&days=&notContacted=   (WhatsApp lists)
+//     GET /api/admin/export/users?format=xlsx&type=...&columns=numbers|full   (same list as Excel, numbers stored as TEXT;
+//                                                    columns=numbers -> only the WhatsApp numbers)
 // ---------------------------------------------------------------------------
 const express = require('express');
 const mongoose = require('mongoose');
@@ -367,13 +370,119 @@ const handleOf = (u) => {
 
 const PDF_LIMIT = 20000;
 
+// ---------------------------------------------------------------------------
+// WhatsApp contact lists (two separate lists):
+//   type=connected      -> channel connected   AND has a WhatsApp number
+//   type=not_connected  -> channel NOT connected AND has a WhatsApp number
+// Numbers are ALWAYS strings (never numeric), exactly as saved.
+// ---------------------------------------------------------------------------
+const CONTACT_LIMIT = 50000;
+
+const contactsFilter = (req) => {
+  const type = String(req.query.type || '');
+  if (!['connected', 'not_connected'].includes(type)) return { error: 'type must be "connected" or "not_connected"' };
+  const days = Math.min(365, Math.max(0, parseInt(req.query.days, 10) || 0)); // 0 = all time
+  const notContacted = String(req.query.notContacted) === 'true';
+  const and = [{ role: 'user' }, { mobile: HAS_MOBILE }, channelCondition(type)];
+  if (days > 0) and.push({ createdAt: { $gte: istDayStart(days - 1) } });
+  if (notContacted) and.push({ contacted: { $ne: true } });
+  return { type, days, notContacted, query: { $and: and } };
+};
+
+const loadContacts = async (f) => {
+  const rows = await User.find(f.query)
+    .select('userId name username email mobile createdAt youtubeChannel.channelId youtubeChannel.channelTitle youtubeChannel.customUrl')
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(CONTACT_LIMIT)
+    .lean();
+  return rows
+    .map((u) => ({
+      userId: u.userId || String(u._id),
+      username: u.username || u.name || '',
+      email: u.email || '',
+      channelName: (u.youtubeChannel && u.youtubeChannel.channelTitle) || '',
+      handle: handleOf(u),
+      mobile: String(u.mobile === null || u.mobile === undefined ? '' : u.mobile).trim(),
+      createdAt: u.createdAt
+    }))
+    .filter((c) => c.mobile !== '');
+};
+
+router.get('/export/contacts', async (req, res) => {
+  try {
+    const f = contactsFilter(req);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const items = await loadContacts(f);
+    res.json({
+      success: true,
+      type: f.type,
+      total: items.length,
+      generatedAt: new Date().toISOString(),
+      items: items.map(({ createdAt, ...rest }) => rest)
+    });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+// Excel copy of the same list. Every number is written as a TEXT cell (no 9.19E+11).
+const sendContactsExcel = async (req, res) => {
+  try {
+    let ExcelJS;
+    try { ExcelJS = require('exceljs'); } catch (_) {
+      return res.status(501).json({ success: false, message: 'Excel library missing on the server. Run "npm install" (exceljs) and restart.' });
+    }
+    const f = contactsFilter(req);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const items = await loadContacts(f);
+
+    const wb = new ExcelJS.Workbook();
+    const numbersOnly = String(req.query.columns) === 'numbers'; // only the WhatsApp numbers
+    const ws = wb.addWorksheet(f.type === 'connected' ? 'Channel connected' : 'Channel not connected', { views: [{ state: 'frozen', ySplit: 1 }] });
+    ws.columns = numbersOnly
+      ? [
+          { header: 'No.', key: 'no', width: 7 },
+          { header: 'WhatsApp number', key: 'mobile', width: 20, style: { numFmt: '@' } }
+        ]
+      : [
+          { header: 'No.', key: 'no', width: 7 },
+          { header: 'Username', key: 'username', width: 22 },
+          { header: 'Channel name', key: 'channelName', width: 26 },
+          { header: 'Handle', key: 'handle', width: 20 },
+          { header: 'Gmail', key: 'email', width: 30 },
+          { header: 'WhatsApp number', key: 'mobile', width: 18, style: { numFmt: '@' } },
+          { header: 'Joined date', key: 'joined', width: 13 }
+        ];
+    ws.getRow(1).font = { bold: true };
+    items.forEach((c, i) => {
+      const row = ws.addRow(numbersOnly
+        ? { no: i + 1, mobile: String(c.mobile) }
+        : { no: i + 1, username: c.username, channelName: c.channelName, handle: c.handle, email: c.email, mobile: String(c.mobile), joined: istDate(c.createdAt) });
+      const cell = row.getCell('mobile');
+      cell.value = String(c.mobile);   // string -> stored as text
+      cell.numFmt = '@';               // text format, so Excel never shows scientific notation
+    });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="tubepilot_${f.type}${numbersOnly ? '_numbers' : ''}_${istDate(new Date())}.xlsx"`);
+    res.setHeader('X-Total-Rows', String(items.length));
+    res.setHeader('Access-Control-Expose-Headers', 'X-Total-Rows, Content-Disposition');
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    if (!res.headersSent) fail(res, err);
+    else res.end();
+  }
+};
+
 router.get('/export/users', async (req, res) => {
   try {
+    if (req.query.format === 'xlsx') return sendContactsExcel(req, res);
     let PDFDocument;
     try { PDFDocument = require('pdfkit'); } catch (_) {
       return res.status(501).json({ success: false, message: 'PDF library missing on the server. Run "npm install" (pdfkit) and restart.' });
     }
-    if (req.query.format && req.query.format !== 'pdf') return res.status(400).json({ success: false, message: 'Only format=pdf is supported' });
+    if (req.query.format && req.query.format !== 'pdf') return res.status(400).json({ success: false, message: 'format must be pdf or xlsx' });
 
     // ---- same filters as the lists on screen
     const and = [{ role: 'user' }];
