@@ -1,4 +1,4 @@
-const 【entity-express¦canonical_name=express】 = require('【entity-express¦canonical_name=express】');
+const express = require('express');
 const crypto = require('crypto');
 const { protect } = require('../middleware/auth');
 const Transaction = require('../models/Transaction');
@@ -9,9 +9,9 @@ const { isConfigured: payuConfigured, PAYU_KEY, IS_PROD, generateHash, buildChec
 const GiftCode = require('../models/GiftCode');
 const { AI_DIAMOND_COST } = require('../utils/aiCost');
 
-const router = 【entity-express¦canonical_name=express】.Router();
+const router = express.Router();
 
-// ✅ FIX: Frontend se match - Price galat the, ab sahi hain
+// Frontend se match - Price sahi hain
 // Frontend: 99 Credits = Rs 10, 299 = Rs 25, 599 = Rs 45, 799 = Rs 55
 // Backend field naam 'diamonds' hi hai (purana data na toote), Frontend me 'Credits' dikhta hai
 const DIAMOND_PACKAGES_BASE = [
@@ -37,14 +37,12 @@ const buildFeatureList = (pkg) => [
   }
 ];
 
-// Frontend ko credits naam se bhi bhejte hain taaki Flutter ko samajhne me dikkat na ho
 const DIAMOND_PACKAGES = DIAMOND_PACKAGES_BASE.map((pkg) => ({ ...pkg, credits: pkg.diamonds, features: buildFeatureList(pkg) }));
 
 router.get('/packages', protect, (req, res) => {
   res.json({ success: true, packages: DIAMOND_PACKAGES, aiCostPerUse: AI_DIAMOND_COST, currentBalance: req.user.diamondBalance, paymentGateway: 'payu', payuEnvironment: IS_PROD ? 'PRODUCTION' : 'TEST' });
 });
 
-// ONLY place that flips a transaction to 'approved' and credits diamonds.
 const creditApprovedTransaction = async (transactionId, source) => {
   const claimed = await Transaction.findOneAndUpdate(
     { _id: transactionId, status: 'pending' },
@@ -71,11 +69,11 @@ const creditApprovedTransaction = async (transactionId, source) => {
     await Notification.create({
       user: updatedUser._id,
       type: 'payment_approved',
-      title: 'Payment Successful 🎉',
-      message: `₹${claimed.amountINR} paid — ${claimed.diamondPackage} Credits added, plan upgraded.`
+      title: 'Payment Successful',
+      message: `Rs ${claimed.amountINR} paid - ${claimed.diamondPackage} Credits added, plan upgraded.`
     });
     await sendPushToUser(updatedUser, {
-      title: 'Payment successful 💎',
+      title: 'Payment successful',
       body: `${claimed.diamondPackage} Credits added to your wallet.`,
       data: { type: 'payment_approved' }
     });
@@ -83,7 +81,6 @@ const creditApprovedTransaction = async (transactionId, source) => {
   return { claimed, updatedUser };
 };
 
-// Asks PayU directly. Returns 'PAID' | 'FAILED' | 'PENDING'. Amount is always cross-checked.
 const checkPayuStatus = async (transaction) => {
   const d = await verifyPayment(transaction.cashfreeOrderId);
   if (!d) return 'PENDING';
@@ -91,7 +88,7 @@ const checkPayuStatus = async (transaction) => {
   if (st === 'success') {
     const paid = Number(d.amt ?? d.transaction_amount);
     if (!Number.isFinite(paid) || Math.abs(paid - transaction.amountINR) > 0.01) {
-      console.error(`🚨 [PayU] AMOUNT MISMATCH txn=${transaction.cashfreeOrderId} paid=${paid} expected=${transaction.amountINR} — NOT crediting`);
+      console.error(`[PayU] AMOUNT MISMATCH txn=${transaction.cashfreeOrderId} paid=${paid} expected=${transaction.amountINR} - NOT crediting`);
       return 'PENDING';
     }
     return 'PAID';
@@ -102,7 +99,6 @@ const checkPayuStatus = async (transaction) => {
 
 const handleCreateOrder = async (req, res) => {
   try {
-    // ✅ FIX: Frontend se credits naam bhi aa sakta hai, dono accept karo
     const rawPackage = req.body.diamondPackage || req.body.credits || req.body.packageId || req.body.amount;
     const pkg = DIAMOND_PACKAGES.find((p) => p.diamonds === Number(rawPackage));
     if (!pkg) {
@@ -131,14 +127,14 @@ const handleCreateOrder = async (req, res) => {
       cashfreeOrderId: txnid
     });
 
-    console.log(`💳 [PayU] Order created — user ${req.user._id}, txnid=${txnid}, ₹${pkg.priceINR}, credits=${pkg.diamonds}`);
+    console.log(`[PayU] Order created - user ${req.user._id}, txnid=${txnid}, Rs ${pkg.priceINR}, credits=${pkg.diamonds}`);
 
     res.status(201).json({ success: true, orderId: txnid, transactionId: transaction._id, payu });
   } catch (err) {
     if (err.code === 'PAYU_NOT_CONFIGURED') {
       return res.status(503).json({ success: false, message: err.message, code: err.code });
     }
-    console.error('❌ [PayU] create-order failed:', err.response?.data || err.message);
+    console.error('[PayU] create-order failed:', err.response?.data || err.message);
     res.status(500).json({ success: false, message: 'Could not start payment. Please try again.' });
   }
 };
@@ -159,7 +155,7 @@ const handleVerifyPayment = async (req, res) => {
     }
 
     const st = await checkPayuStatus(transaction);
-    console.log(`💳 [PayU] Verify — txn ${orderId}: ${st}`);
+    console.log(`[PayU] Verify - txn ${orderId}: ${st}`);
 
     if (st === 'PAID') {
       const result = await creditApprovedTransaction(transaction._id, 'PayU');
@@ -178,7 +174,7 @@ const handleVerifyPayment = async (req, res) => {
 
     return res.json({ success: true, status: st === 'FAILED' ? 'failed' : 'pending', message: st === 'FAILED' ? 'Payment was not completed' : 'Payment not completed yet', transaction });
   } catch (err) {
-    console.error('❌ [PayU] verify-payment failed:', err.response?.data || err.message);
+    console.error('[PayU] verify-payment failed:', err.response?.data || err.message);
     res.status(500).json({ success: false, message: 'Could not verify payment. Please check My Requests or contact support.' });
   }
 };
@@ -195,13 +191,13 @@ router.post('/payu/hash', protect, async (req, res) => {
     if (looksLikePayment) {
       const txn = await Transaction.findOne({ cashfreeOrderId: parts[1], user: req.user._id, status: 'pending', paymentMethod: 'payu' });
       if (!txn || parts[0] !== PAYU_KEY || Math.abs(Number(parts[2]) - txn.amountINR) > 0.001) {
-        console.warn(`🚨 [PayU] hash request refused for user ${req.user._id}, txn=${parts[1]}`);
+        console.warn(`[PayU] hash request refused for user ${req.user._id}, txn=${parts[1]}`);
         return res.status(403).json({ success: false, message: 'Hash request refused' });
       }
     }
     res.json({ success: true, hash: generateHash({ hashString, hashType, postSalt }) });
   } catch (err) {
-    console.error('❌ [PayU] hash error:', err.message);
+    console.error('[PayU] hash error:', err.message);
     res.status(500).json({ success: false, message: 'Could not generate hash' });
   }
 });
@@ -216,7 +212,7 @@ router.post('/verify', protect, handleVerifyPayment);
 const resultPage = (req, res) => {
   res.status(200).send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Payment</title></head>
 <body style="font-family:sans-serif;text-align:center;padding-top:60px;color:#222;">
-<h2>Processing your payment…</h2><p>You can close this window and return to the app. Credits are credited automatically once PayU confirms.</p></body></html>`);
+<h2>Processing your payment...</h2><p>You can close this window and return to the app. Credits are credited automatically once PayU confirms.</p></body></html>`);
 };
 router.get('/verify', resultPage);
 router.post('/payu/result', resultPage);
@@ -233,13 +229,13 @@ router.post('/payu/webhook', async (req, res) => {
     if (transaction.type === 'subscription_charge') {
       const subRoute = require('./subscription');
       const r = await subRoute.finalizeFromPayu(transaction._id, 'PayU webhook');
-      console.log(`💳 [PayU Webhook] subscription txn ${txnid}: ${r.state}`);
+      console.log(`[PayU Webhook] subscription txn ${txnid}: ${r.state}`);
       return res.status(200).json({ success: true });
     }
 
     if (transaction.type === 'live_plan_purchase') {
       const stLive = await checkPayuStatus(transaction);
-      console.log(`💳 [PayU Webhook] live plan txn ${txnid}: ${stLive}`);
+      console.log(`[PayU Webhook] live plan txn ${txnid}: ${stLive}`);
       if (stLive === 'PAID') {
         const live = require('./livePlans');
         await live.creditApprovedLivePlanTransaction(transaction._id, 'PayU webhook');
@@ -248,14 +244,14 @@ router.post('/payu/webhook', async (req, res) => {
     }
 
     const st = await checkPayuStatus(transaction);
-    console.log(`💳 [PayU Webhook] txn ${txnid}: ${st}`);
+    console.log(`[PayU Webhook] txn ${txnid}: ${st}`);
     if (st === 'PAID') {
       const result = await creditApprovedTransaction(transaction._id, 'PayU webhook');
-      if (result) console.log(`✅ [PayU Webhook] txn ${txnid}: credited ${result.claimed.diamondPackage} Credits`);
+      if (result) console.log(`[PayU Webhook] txn ${txnid}: credited ${result.claimed.diamondPackage} Credits`);
     }
     res.status(200).json({ success: true });
   } catch (err) {
-    console.error('❌ [PayU Webhook] error:', err.response?.data || err.message);
+    console.error('[PayU Webhook] error:', err.response?.data || err.message);
     res.status(200).json({ success: true });
   }
 });
@@ -284,7 +280,7 @@ router.post('/redeem-gift-code', protect, async (req, res) => {
     await Notification.create({
       user: req.user._id,
       type: 'gift_code_redeemed',
-      title: 'Gift Code Redeemed 🎁',
+      title: 'Gift Code Redeemed',
       message: `+${claimed.diamondValue} Credits added to your wallet.`
     });
 
@@ -327,10 +323,10 @@ async function autoCheckPendingOrders() {
           const st = await checkPayuStatus(transaction);
           if (st === 'PAID') {
             const result = await creditApprovedTransaction(transaction._id, 'auto-check job');
-            if (result) console.log(`✅ [PayU AutoCheck] txn ${transaction.cashfreeOrderId}: credited ${result.claimed.diamondPackage} Credits`);
+            if (result) console.log(`[PayU AutoCheck] txn ${transaction.cashfreeOrderId}: credited ${result.claimed.diamondPackage} Credits`);
           }
         } catch (err) {
-          console.error(`❌ [PayU AutoCheck] txn ${transaction.cashfreeOrderId} failed:`, err.response?.data || err.message);
+          console.error(`[PayU AutoCheck] txn ${transaction.cashfreeOrderId} failed:`, err.response?.data || err.message);
         }
       }));
       if (i + AUTO_CHECK_BATCH_SIZE < pending.length) {
@@ -340,10 +336,10 @@ async function autoCheckPendingOrders() {
 
     await Transaction.updateMany(
       { type: 'diamond_purchase', status: 'pending', paymentMethod: 'payu', createdAt: { $lt: cutoff } },
-      { $set: { status: 'rejected', adminNote: `Auto-expired — no payment confirmation within ${AUTO_CHECK_MAX_AGE_HOURS}h` } }
+      { $set: { status: 'rejected', adminNote: `Auto-expired - no payment confirmation within ${AUTO_CHECK_MAX_AGE_HOURS}h` } }
     );
   } catch (err) {
-    console.error('❌ [PayU AutoCheck] job run failed:', err.message);
+    console.error('[PayU AutoCheck] job run failed:', err.message);
   } finally {
     autoCheckRunning = false;
   }
@@ -351,9 +347,9 @@ async function autoCheckPendingOrders() {
 
 if (payuConfigured) {
   setInterval(autoCheckPendingOrders, AUTO_CHECK_INTERVAL_MS);
-  console.log('🔄 [PayU AutoCheck] background job started');
+  console.log('[PayU AutoCheck] background job started');
 } else {
-  console.warn('⚠ [PayU AutoCheck] PayU credentials not configured — job disabled.');
+  console.warn('[PayU AutoCheck] PayU credentials not configured - job disabled.');
 }
 
 module.exports = router;
