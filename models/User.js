@@ -5,7 +5,7 @@ const YouTubeChannelSchema = new mongoose.Schema({
   channelId: String,
   channelTitle: String,
   thumbnail: String,
-  customUrl: String, // NEW: channel handle (@name) shown in the admin panel
+  customUrl: String,
   subscriberCount: String,
   category: { type: String, default: null },
   accessToken: String,
@@ -56,30 +56,9 @@ const MetaPendingPageSchema = new mongoose.Schema({
   }
 }, { _id: false });
 
-// -----------------------------------------------------------------------
-// ⚠️ NEW: Live Streaming plan tracking.
-//
-// planCategory: 'none' | 'day' | 'month'
-//   - 'day'   -> Day Pass (Starter/Standard/Advanced/Pro/Max). Expires at
-//                the end of the SAME calendar day it was purchased on
-//                (Option B — decided by boss), regardless of leftover hours.
-//   - 'month' -> Monthly Pass (Basic/Standard/Advanced/Premium). Valid for
-//                exactly 30 days from purchaseAt (Option B). Hours reset
-//                only via a NEW purchase — there is no free auto-renewal
-//                since Cashfree isn't set up for recurring billing here.
-//
-// hoursAllotted / hoursUsed: tracked in SECONDS internally for precision
-// (see hoursUsedSeconds), exposed as hours to the app.
-//
-// purchaseAt: when this plan was bought — used for both day-expiry
-// (compare calendar date) and month-expiry (purchaseAt + 30 days).
-//
-// freeTrialUsed: every user gets ONE 5-minute free live test, tracked here
-// so it can't be reused.
-// -----------------------------------------------------------------------
 const LiveStreamPlanSchema = new mongoose.Schema({
   planCategory: { type: String, enum: ['none', 'day', 'month'], default: 'none' },
-  planName: { type: String, default: null }, // e.g. 'Starter', 'Basic' — for display only
+  planName: { type: String, default: null },
   hoursAllottedSeconds: { type: Number, default: 0 },
   hoursUsedSeconds: { type: Number, default: 0 },
   purchaseAt: { type: Date, default: null },
@@ -92,27 +71,26 @@ const UserSchema = new mongoose.Schema({
   username: { type: String, unique: true, sparse: true },
   email: { type: String, unique: true, sparse: true, lowercase: true, trim: true },
   phone: { type: String, unique: true, sparse: true },
-  // NEW: mobile saved by POST /api/auth/save-mobile (was saved with strict:false before).
-  // Declared here so admin queries / filters on it are never stripped by Mongoose.
   mobile: { type: String },
   mobileIsWhatsapp: { type: Boolean },
   password: { type: String, select: false },
-  authProvider: { type: String, enum: ['local', 'google', 'phone'], default: 'local' },
+  authProvider: { type: String, enum: ['local', 'google', 'phone'], default: 'google' },
   googleId: { type: String, sparse: true },
   avatar: { type: String, default: '' },
   language: { type: String, default: 'English' },
   referralCode: { type: String, unique: true, sparse: true },
   referredBy: { type: String, default: null },
+
+  // ✅ CREDITS SYSTEM: Backend field naam 'diamondBalance' hi hai taaki purana data na toote
+  // Frontend me isko 'Credits' dikhate hain. 99 Credits = Rs 10, 299 = Rs 25, 599 = Rs 45, 799 = Rs 55
   diamondBalance: { type: Number, default: 0 },
   autoRefillDiamonds: { type: Boolean, default: false },
 
-  // ⚠️ UPDATED (Boss request — upload credits): NEW users no longer get 20 free uploads.
-  //   ₹1 plan payment  -> +20 uploads
-  //   credits reach 0  -> notice -> 24h later ₹10 auto-debit -> +30 uploads and +99 diamonds (1 month)
-  // This counter is THE "credit" — every plan upload is deducted from it (routes/video.js chargeForUpload),
-  // and cron/subscriptionScheduler.js watches it hitting 0. Existing users keep whatever they still have.
-  freeUploadsRemaining: { type: Number, default: 0 },
-  freeUploadsResetAt: { type: Date, default: () => new Date(new Date().setMonth(new Date().getMonth() + 1)) },
+  // ✅ FREE UPLOADS: Naye user ko 3 free uploads, ek baar. Koi monthly reset nahi.
+  // 3 khatam hone ke baad Credit Store se Credits khareedne honge.
+  // Live Stream alag hai - uska apna plan hai, Credits se nahi chalega.
+  freeUploadsRemaining: { type: Number, default: 3 },
+  freeUploadsResetAt: { type: Date, default: null },
   storageUsedBytes: { type: Number, default: 0 },
   fcmTokens: [{ type: String }],
   oneSignalPlayerIds: [{ type: String }],
@@ -128,18 +106,14 @@ const UserSchema = new mongoose.Schema({
     expiresAt: { type: Date, default: null }
   },
 
-  // Plan/quota system — whichever Diamond Store package the user last
-  // purchased decides feature access.
-  activeTier: { type: Number, default: 0 }, // 0 = no plan yet, 1..4 = package tier
+  activeTier: { type: Number, default: 0 },
   thumbnailPromptsRemaining: { type: Number, default: 0 },
   seoScoreLevel: { type: String, enum: ['none', 'basic', 'advance'], default: 'none' },
-  // UPDATE16: Smart Scheduler Auto-Slotting. ON = scheduled uploads are auto-placed at the user's
-  // best (real, YouTube-data based) time; OFF = the time the user picks manually is used.
   autoSlotting: { type: Boolean, default: false },
   competitorLevel: { type: String, enum: ['none', 'basic', 'advance'], default: 'none' },
 
-  // ⚠️ NEW: Live Streaming plan (day pass / monthly pass) — completely
-  // separate system from the Diamond Store tiers above.
+  // Live Stream - Credits se alag system
+  // Starter Rs 35 (5 hours, same day), Standard Rs 50 (7 hours, same day), Advanced Rs 75
   liveStream: { type: LiveStreamPlanSchema, default: () => ({}) },
 
   refreshTokens: [{ type: String }],
@@ -148,14 +122,11 @@ const UserSchema = new mongoose.Schema({
 
   mcpConnectedAt: { type: Date, default: null },
 
-  // NEW: admin "New Users" outreach tracking (admin messaged this user on WhatsApp)
   contacted: { type: Boolean, default: false },
   contactedAt: { type: Date, default: null },
   contactNote: { type: String, default: '' },
-  // which message/segment the admin used when marking this user contacted (Campaigns page)
   contactCampaign: { type: String, default: '' },
 
-  // admin can stop the "connect your channel" popup for ONE user
   channelReminderMuted: { type: Boolean, default: false }
 }, { timestamps: true });
 
