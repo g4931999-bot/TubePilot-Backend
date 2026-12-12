@@ -18,12 +18,14 @@ const {
 } = require('../utils/dateHelpers');
 
 const { getBestTimeProfile, pickAutoSlots } = require('../utils/bestTimes');
-const { requirePaid } = require('../utils/paywall');
+// ✅ FIX: requirePaid HATA DIYA - Upload ke liye payment ki zaroorat nahi hai
+// Flow: 3 Free Uploads -> Uske baad Credits -> Credits khatam -> Credit Store
 const { analyzeVideo } = require('../utils/videoAnalyzer');
 
 const router = express.Router();
 
-const DIAMOND_COST_PER_UPLOAD = Number(process.env.DIAMOND_COST_PER_UPLOAD || 10);
+// ✅ Credits cost per upload: 1 upload = 10 Credits (Backend field naam diamondBalance hi hai)
+const DIAMOND_COST_PER_UPLOAD = Number(process.env.DIAMOND_COST_PER_UPLOAD || process.env.CREDIT_COST_PER_UPLOAD || 10);
 const MIN_SCHEDULE_BUFFER_MS = 60 * 60 * 1000;
 const FREE_PLAN_DAILY_LIMIT = 1;
 const PREMIUM_PLAN_DAILY_LIMIT = 2;
@@ -37,13 +39,11 @@ const chargeForUpload = (user) => {
     user.diamondBalance -= DIAMOND_COST_PER_UPLOAD;
     return { usedFreeUpload: false, diamondsCharged: DIAMOND_COST_PER_UPLOAD };
   }
-  const err = new Error('Not enough diamonds. Please buy more diamonds to upload.');
+  const err = new Error('Not enough Credits. Please buy Credits from Credit Store to upload.');
   err.code = 'INSUFFICIENT_DIAMONDS';
   throw err;
 };
 
-// AUTO TITLE / DESCRIPTION / TAGS: runs in the background right after the upload (the video is always
-// scheduled at least 1 hour ahead, so it is ready long before publishing). Fills ONLY what the user left empty.
 const autoFillMeta = async (videoId, user, fallbackTitle) => {
   try {
     const video = await Video.findById(videoId);
@@ -67,7 +67,7 @@ const autoFillMeta = async (videoId, user, fallbackTitle) => {
       recentTitles
     });
     if (!meta) {
-      console.log(`ℹ️ [AutoMeta] no result for video ${video._id} (kept what the user typed)`);
+      console.log(`ℹ [AutoMeta] no result for video ${video._id} (kept what the user typed)`);
       return;
     }
 
@@ -87,11 +87,10 @@ const autoFillMeta = async (videoId, user, fallbackTitle) => {
     }
     console.log(`✨ [AutoMeta] video ${video._id}: "${meta.title}"`);
   } catch (e) {
-    console.error('⚠️ [AutoMeta] failed:', e.message);
+    console.error('⚠ [AutoMeta] failed:', e.message);
   }
 };
 
-// Poster frame of a stored Cloudinary video (1st second) - used when no thumbnail was uploaded.
 const posterFromVideoUrl = (url) => {
   const u = String(url || '');
   if (!u.includes('/video/upload/')) return '';
@@ -166,16 +165,11 @@ const assertDailyLimitOk = async (user, dateStr, excludeVideoId = null) => {
   }
 };
 
-// UPDATE16 - Auto-Slotting helpers. The user-level switch (User.autoSlotting) must be ON
-// AND the request must say it is a scheduled upload in auto mode (autoSlot=true),
-// so "Live" uploads are never moved.
 const autoSlotPickDeps = (user) => ({
   dailyLimit: getUserDailyPostLimit(user),
   countOnDate: (dateStr) => countUserVideosOnISTDate(user._id, dateStr)
 });
 
-// Local, read-only token-freshness check — same duplicated pattern used in
-// routes/analytics.js (cron/scheduler.js's internal helper isn't exported).
 const ensureFreshTokenForVideos = async (user) => {
   const channel = user.youtubeChannel;
   const isExpired = !channel.tokenExpiryDate || Date.now() > channel.tokenExpiryDate - 60000;
@@ -188,8 +182,8 @@ const ensureFreshTokenForVideos = async (user) => {
 };
 
 // @route POST /api/videos/upload
-// requirePaid runs BEFORE multer: a user who has not paid is rejected without the file being read.
-router.post('/upload', protect, requirePaid, upload.fields([{ name: 'video', maxCount: 1 }, { name: 'thumbnail', maxCount: 1 }]), async (req, res) => {
+// ✅ FIX: requirePaid HATA DIYA - pehle Free Uploads chalenge, phir Credits katenge
+router.post('/upload', protect, upload.fields([{ name: 'video', maxCount: 1 }, { name: 'thumbnail', maxCount: 1 }]), async (req, res) => {
   try {
     const user = req.user;
     if (!req.files || !req.files.video) {
@@ -217,9 +211,6 @@ router.post('/upload', protect, requirePaid, upload.fields([{ name: 'video', max
     const perPlatformMeta = {};
     const scheduledDates = [];
 
-    // UPDATE16: Auto-Slotting ON -> publish at the user's best real time.
-    // Falls back to the manually picked time if there is not enough YouTube data yet;
-    // if there is no manual time either we refuse (never silently publish "live").
     let autoSlotAt = null;
     const wantsAuto = user.autoSlotting === true && req.body.autoSlot === 'true';
     if (wantsAuto) {
@@ -357,8 +348,8 @@ router.post('/upload', protect, requirePaid, upload.fields([{ name: 'video', max
   } catch (err) {
     if (err.code === 'INSUFFICIENT_DIAMONDS') {
       sendOneSignalToUser(req.user, {
-        title: 'Your credits are over 💎',
-        body: 'Your free uploads and diamonds are used up. Please buy diamonds to upload.',
+        title: 'Your Credits are over 💎',
+        body: 'Your free uploads and Credits are used up. Please buy Credits from Credit Store to upload.',
         data: { type: 'insufficient_diamonds' }
       }).catch(() => {});
       return res.status(402).json({ success: false, message: err.message, code: err.code });
@@ -374,7 +365,8 @@ router.post('/upload', protect, requirePaid, upload.fields([{ name: 'video', max
 });
 
 // @route POST /api/videos/bulk-upload
-router.post('/bulk-upload', protect, requirePaid, upload.array('videos', 30), async (req, res) => {
+// ✅ FIX: requirePaid HATA DIYA
+router.post('/bulk-upload', protect, upload.array('videos', 30), async (req, res) => {
   try {
     const user = req.user;
     const files = req.files;
@@ -407,13 +399,10 @@ router.post('/bulk-upload', protect, requirePaid, upload.array('videos', 30), as
       return res.status(402).json({
         success: false,
         code: 'INSUFFICIENT_DIAMONDS',
-        message: `You have credits for ${availableCredits} upload(s), but ${files.length} video(s) were submitted. Please buy more diamonds or reduce the batch size.`
+        message: `You have Credits for ${availableCredits} upload(s), but ${files.length} video(s) were submitted. Please buy more Credits or reduce the batch size.`
       });
     }
 
-    // UPDATE16: Auto-Slotting ON -> every video goes to the user's best real time on the
-    // next days with room (today skipped, same as before). No data yet -> old behaviour
-    // (preferredTime) so the batch still works.
     let autoTimes = null;
     let autoSlotNote = '';
     if (user.autoSlotting === true && req.body.autoSlot === 'true') {
@@ -534,15 +523,6 @@ router.post('/bulk-upload', protect, requirePaid, upload.array('videos', 30), as
   }
 });
 
-// ⚠️ NEW (Boss request — "My Videos" screen): a single combined list of
-// EVERY video the creator has — TubePilot's own queued/uploaded DB
-// records AND real videos live on the connected YouTube channel — with
-// duplicates merged (a DB video that's already live on YouTube is shown
-// once, using the live YouTube copy's title/description/tags/thumbnail as
-// the source of truth, since that's what's actually public).
-//
-// IMPORTANT: this route must stay registered ABOVE '/:id' so Express
-// doesn't try to match "library" as an :id.
 router.get('/library', protect, async (req, res) => {
   try {
     const dbVideos = await Video.find({ user: req.user._id }).sort({ createdAt: -1 }).limit(100);
@@ -553,7 +533,7 @@ router.get('/library', protect, async (req, res) => {
         const accessToken = await ensureFreshTokenForVideos(req.user);
         ytVideos = await listChannelVideos(accessToken, { maxResults: 100 });
       } catch (err) {
-        console.error('⚠️ [Library] Could not fetch YouTube channel videos:', err.message);
+        console.error('⚠ [Library] Could not fetch YouTube channel videos:', err.message);
       }
     }
 
@@ -579,7 +559,6 @@ router.get('/library', protect, async (req, res) => {
         thumbnail: liveMatch?.thumbnail || ytTarget?.thumbnailUrl || posterFromVideoUrl(video.storageUrl || video.videoUrl),
         posterUrl: posterFromVideoUrl(video.storageUrl || video.videoUrl),
         status: video.status,
-        // UPDATE22: REAL numbers from YouTube only (null when the video is not live on YouTube yet)
         viewCount: liveMatch && liveMatch.viewCount != null ? liveMatch.viewCount : null,
         publishedAt: liveMatch?.publishedAt || null,
         createdAt: video.createdAt
@@ -611,9 +590,6 @@ router.get('/library', protect, async (req, res) => {
   }
 });
 
-// UPDATE16 - Smart Scheduler Auto-Slotting switch. Registered ABOVE '/:id'.
-// GET   /api/videos/auto-slotting -> { enabled, nextSlot (ISO|null), videosUsed, reason }
-// PATCH /api/videos/auto-slotting { enabled: bool }
 router.get('/auto-slotting', protect, async (req, res) => {
   try {
     let nextSlot = null;
@@ -671,7 +647,6 @@ router.get('/:id', protect, async (req, res) => {
   }
 });
 
-// ⚠️ UPDATED (Boss request — My Videos edit sheet needs to save tags too)
 router.patch('/:id/metadata', protect, async (req, res) => {
   try {
     const { platform, title, description, caption, hashtags, tags } = req.body;
@@ -718,9 +693,6 @@ router.patch('/:id/metadata', protect, async (req, res) => {
   }
 });
 
-// ⚠️ NEW (Boss request — "My Videos" thumbnail change, for a video still
-// in TubePilot's own queue/draft). If it's already live on YouTube, the
-// new thumbnail goes straight to YouTube instead of just our own DB copy.
 router.patch('/:id/thumbnail', protect, upload.single('thumbnail'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ success: false, message: 'thumbnail file is required' });
@@ -803,13 +775,6 @@ router.patch('/:id/schedule/:platform', protect, async (req, res) => {
   }
 });
 
-// ⚠️ UPDATED (Boss request — "My Videos" delete must remove BOTH the
-// TubePilot record AND the real YouTube video): previously blocked
-// deleting an already fully-uploaded video entirely. That restriction is
-// now removed — if this video has a live YouTube target, it's deleted
-// from YouTube first, then the TubePilot record is removed. A YouTube
-// delete failure (already gone, dead token) never blocks cleaning up the
-// local record — the user's "Delete" action should always finish.
 router.delete('/:id', protect, async (req, res) => {
   try {
     const video = await Video.findOne({ _id: req.params.id, user: req.user._id });
@@ -825,12 +790,10 @@ router.delete('/:id', protect, async (req, res) => {
           videoId: ytTarget.platformPostId
         });
       } catch (err) {
-        console.error('⚠️ [Video Delete] YouTube delete failed, continuing with local delete:', err.message);
+        console.error('⚠ [Video Delete] YouTube delete failed, continuing with local delete:', err.message);
       }
     }
 
-    // Only refund credits for a video that never actually finished
-    // publishing — an already-live video's credit was legitimately spent.
     if (!video.refundIssued && video.status !== 'uploaded') {
       if (video.usedFreeUpload) {
         req.user.freeUploadsRemaining += 1;
