@@ -28,41 +28,12 @@ const issueTokens = async (res, user) => {
   return { accessToken, refreshToken };
 };
 
-// @route POST /api/auth/signup
+// @route POST /api/auth/signup - DISABLED: Google-only signup
 router.post('/signup', async (req, res) => {
-  try {
-    const { name, email, password, referredBy } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ success: false, message: 'Email and password are required' });
-    }
-
-    const existing = await User.findOne({ email: email.toLowerCase() });
-    if (existing) {
-      return res.status(409).json({ success: false, message: 'Email already registered' });
-    }
-
-    const userId = await generateUserId();
-    const referralCode = await generateReferralCode(userId);
-
-    const user = await User.create({
-      userId,
-      name: name || '',
-      email: email.toLowerCase(),
-      password,
-      authProvider: 'local',
-      referralCode,
-      referredBy: referredBy || null,
-      freeUploadsRemaining: Number(process.env.SIGNUP_FREE_UPLOADS || 3) // new model: 3 free uploads, once
-    });
-
-    const { accessToken, refreshToken } = await issueTokens(res, user);
-    res.status(201).json({ success: true, accessToken, refreshToken, user: user.toSafeObject() });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
+  return res.status(410).json({ success: false, code: 'GOOGLE_ONLY', message: 'Please sign up with Google' });
 });
 
-// @route POST /api/auth/login
+// @route POST /api/auth/login - Kept for OLD users only, new users Google se aayenge
 router.post('/login', async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -82,10 +53,10 @@ router.post('/login', async (req, res) => {
   }
 });
 
-// @route POST /api/auth/google
+// @route POST /api/auth/google - MAIN SIGNUP / LOGIN
 router.post('/google', async (req, res) => {
   try {
-    const { idToken } = req.body;
+    const { idToken, referredBy } = req.body;
     if (!idToken) return res.status(400).json({ success: false, message: 'idToken is required' });
 
     const ticket = await googleClient.verifyIdToken({
@@ -99,7 +70,9 @@ router.post('/google', async (req, res) => {
       user = await User.findOne({ email: payload.email });
     }
 
+    let isNewUser = false;
     if (!user) {
+      isNewUser = true;
       const userId = await generateUserId();
       const referralCode = await generateReferralCode(userId);
       user = await User.create({
@@ -110,7 +83,8 @@ router.post('/google', async (req, res) => {
         googleId: payload.sub,
         authProvider: 'google',
         referralCode,
-        freeUploadsRemaining: Number(process.env.SIGNUP_FREE_UPLOADS || 3) // new model: 3 free uploads, once
+        referredBy: referredBy || null,
+        freeUploadsRemaining: 3 // NEW MODEL: 3 free uploads, once
       });
     } else if (!user.googleId) {
       user.googleId = payload.sub;
@@ -119,7 +93,7 @@ router.post('/google', async (req, res) => {
     }
 
     const { accessToken, refreshToken } = await issueTokens(res, user);
-    res.json({ success: true, accessToken, refreshToken, user: user.toSafeObject(), isNewUser: !user.username });
+    res.json({ success: true, accessToken, refreshToken, user: user.toSafeObject(), isNewUser });
   } catch (err) {
     res.status(401).json({ success: false, message: 'Google authentication failed', error: err.message });
   }
@@ -162,8 +136,7 @@ router.get('/me', protect, async (req, res) => {
   res.json({ success: true, user: req.user.toSafeObject() });
 });
 
-// @route POST /api/auth/save-mobile  { mobile, isWhatsapp }
-// Any country: optional leading +, 7-15 digits (spaces / dashes are ignored).
+// @route POST /api/auth/save-mobile
 router.post('/save-mobile', protect, async (req, res) => {
   try {
     const raw = String(req.body.mobile || '').trim();
@@ -172,7 +145,6 @@ router.post('/save-mobile', protect, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Enter a valid mobile number (7-15 digits)' });
     }
     const mobile = (raw.startsWith('+') ? '+' : '') + digits;
-    // strict:false -> saved even if the User schema has no `mobile` field yet
     await User.updateOne(
       { _id: req.user._id },
       { $set: { mobile, mobileIsWhatsapp: req.body.isWhatsapp !== false } },
@@ -205,8 +177,10 @@ router.post('/setup-username', protect, async (req, res) => {
   }
 });
 
-const REFERRAL_SIGNUP_BONUS_DIAMONDS = 10;
-const REFERRER_BONUS_DIAMONDS = 5;
+// ✅ FIX: Referral - Frontend se match - Dono ko 2 Credits
+// Sharer ko 2 Credits, New user ko 2 Credits
+const REFERRAL_SIGNUP_BONUS_DIAMONDS = 2;
+const REFERRER_BONUS_DIAMONDS = 2;
 
 router.post('/apply-referral', protect, async (req, res) => {
   try {
@@ -234,7 +208,7 @@ router.post('/apply-referral', protect, async (req, res) => {
 
     res.json({
       success: true,
-      message: `Referral applied! You received ${REFERRAL_SIGNUP_BONUS_DIAMONDS} bonus diamonds, and your referrer received ${REFERRER_BONUS_DIAMONDS}.`,
+      message: `Referral applied! You received 2 Credits, and your referrer received 2 Credits.`,
       diamondBalance: req.user.diamondBalance
     });
   } catch (err) {
